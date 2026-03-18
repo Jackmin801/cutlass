@@ -160,6 +160,9 @@ def moe_permute(hidden_states, topk_ids, topk_weights, lora_ids, num_experts):
         token_eids = active_expert_ids.to(torch.int32)
         token_lids = active_lora_ids.to(torch.int32)
 
+        # Cumulative offsets for F.grouped_mm (end of each group)
+        offs = group_counts.cumsum(0).to(torch.int32)
+
         lora_info = {
             "active_idx": active_idx,
             "inverse": inverse,
@@ -168,6 +171,7 @@ def moe_permute(hidden_states, topk_ids, topk_weights, lora_ids, num_experts):
             "lora_ids": lora_ids_grouped,
             "token_eids": token_eids,
             "token_lids": token_lids,
+            "offs": offs,
             "G": num_groups,
             "max_m": max_m,
         }
@@ -307,36 +311,41 @@ def _scatter_add_2slice(output, active_idx, delta1, delta2, inv, pos, split):
     return output
 
 
+@torch.compile(mode="max-autotune")
+def _scatter_gate_up(gate_up, ai, delta_gate, delta_up, INTER):
+    gate_up[ai, :INTER] += delta_gate
+    gate_up[ai, INTER:] += delta_up
+    return gate_up
+
+
 def lora1_grouped(permuted_h, gate_up, lora_info, w1_lora_a, w1_lora_b):
-    """LoRA1 via _grouped_mm (better for large INPUT_DIM=6144)."""
+    """LoRA1 via F.grouped_mm with jagged offsets — no padding needed."""
     if lora_info is None:
         return
 
     INTER = w1_lora_b.shape[3]
     RANK = w1_lora_a.shape[3]
     ai = lora_info["active_idx"]
-    inv = lora_info["inverse"]
-    pos = lora_info["pos"]
     eids = lora_info["expert_ids"]
     lids = lora_info["lora_ids"]
-    G = lora_info["G"]
-    max_m = lora_info["max_m"]
+    offs = lora_info["offs"]
 
-    h_padded = _pad_input(permuted_h, ai, inv, pos, G, max_m)
+    h_active = permuted_h[ai]
 
+    # Combined gate+up pass A weights
     wa_gate = w1_lora_a[lids, eids, 0]
     wa_up = w1_lora_a[lids, eids, 1]
-    wa_combined = torch.cat([wa_gate, wa_up], dim=1).transpose(-1, -2)
+    wa = torch.cat([wa_gate, wa_up], dim=1).permute(0, 2, 1).contiguous()
 
-    tmp_combined = torch._grouped_mm(h_padded, wa_combined)
+    tmp = F.grouped_mm(h_active, wa, offs=offs)
 
-    wb_gate = w1_lora_b[lids, eids, 0].transpose(-1, -2)
-    wb_up = w1_lora_b[lids, eids, 1].transpose(-1, -2)
+    wb_gate = w1_lora_b[lids, eids, 0].permute(0, 2, 1).contiguous()
+    wb_up = w1_lora_b[lids, eids, 1].permute(0, 2, 1).contiguous()
 
-    delta_gate = torch._grouped_mm(tmp_combined[:, :, :RANK].contiguous(), wb_gate)
-    delta_up = torch._grouped_mm(tmp_combined[:, :, RANK:].contiguous(), wb_up)
+    delta_gate = F.grouped_mm(tmp[:, :RANK].contiguous(), wb_gate, offs=offs)
+    delta_up = F.grouped_mm(tmp[:, RANK:].contiguous(), wb_up, offs=offs)
 
-    _scatter_add_2slice(gate_up, ai, delta_gate, delta_up, inv, pos, INTER)
+    _scatter_gate_up(gate_up, ai, delta_gate, delta_up, INTER)
 
 
 # ─── Step 3: SwiGLU ───────────────────────────────────────────────────────────
@@ -419,17 +428,33 @@ def gemm2_blockscaled_cutlass_preq(inter_fp8_all, inter_sf_all, w2, expert_offse
 # ─── Step 5: LoRA2 ────────────────────────────────────────────────────────────
 
 def lora2_grouped(intermediate, down, lora_info, w2_lora_a, w2_lora_b):
-    """LoRA2 via Triton fused kernel."""
+    """LoRA2 via F.grouped_mm with jagged offsets."""
     if lora_info is None:
         return
-    from fused_kernels import fused_lora
 
     ai = lora_info["active_idx"]
-    token_eids = lora_info["token_eids"]
-    token_lids = lora_info["token_lids"]
+    eids = lora_info["expert_ids"]
+    lids = lora_info["lora_ids"]
+    G = lora_info["G"]
+    offs = lora_info["offs"]
 
-    fused_lora(intermediate, down, w2_lora_a, w2_lora_b,
-               ai, token_eids, token_lids)
+    inter_active = intermediate[ai]  # (N_active, INTER)
+
+    # w2_lora_a: (MAX_LORAS, LOCAL_EXPERTS, RANK, INTER) -> (G, INTER, RANK)
+    wa = w2_lora_a[lids, eids].permute(0, 2, 1).contiguous()  # (G, INTER, RANK)
+    # w2_lora_b: (MAX_LORAS, LOCAL_EXPERTS, HIDDEN, RANK) -> (G, RANK, HIDDEN)
+    wb = w2_lora_b[lids, eids].permute(0, 2, 1).contiguous()  # (G, RANK, HIDDEN)
+
+    tmp = F.grouped_mm(inter_active, wa, offs=offs)
+    delta = F.grouped_mm(tmp, wb, offs=offs)
+
+    _scatter_add_1d(down, ai, delta)
+
+
+@torch.compile(mode="max-autotune")
+def _scatter_add_1d(output, idx, delta):
+    output[idx] += delta
+    return output
 
 
 # ─── Step 6: Weighted unpermute ───────────────────────────────────────────────
