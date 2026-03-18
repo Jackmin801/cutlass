@@ -1,0 +1,1 @@
+ncu python examples/blackwell/grouped_blockscaled_gemm.py --ab_dtype Float4E2M1FN --sf_dtype Float8E8M0FNU --sf_vec_size 16 --c_dtype Float16 --mma_tiler_mn 128,128 --cluster_shape_mn 1,1 --problem_sizes_mnkl "(8192,1280,32,1),(32,384,1536,1),(640,1280,32,1),(640,160,32,1)" --num_groups 4 --warmup_iterations 1 --iterations 10 --skip_ref_check
