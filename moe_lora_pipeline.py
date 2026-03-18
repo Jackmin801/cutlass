@@ -2,7 +2,7 @@
 Fused MoE + LoRA pipeline for Blackwell (SM100)
 
 Pipeline:
-  Step 0: Permute — sort tokens by expert, build grouped GEMM metadata
+  Step 0: Permute — sort tokens by (expert, lora_id), build grouped GEMM + LoRA metadata
   Step 1: GEMM1 (FP8 blockscaled grouped GEMM) — gate_up = permuted_h @ w1.T
   Step 2: LoRA1 (BF16 grouped matmul) — gate_up += permuted_h @ lora_a.T @ lora_b.T
   Step 3: SwiGLU activation — intermediate = silu(gate) * up
@@ -29,19 +29,22 @@ MOE_INTERMEDIATE_SIZE = 2048
 GLOBAL_EXPERTS = 256
 LOCAL_EXPERTS = GLOBAL_EXPERTS // EP_SIZE
 
-USE_CUTLASS = True  # Toggle between CUTLASS and reference GEMM
+USE_CUTLASS = True
 
 
-# ─── CUTLASS GEMM setup (lazy import) ─────────────────────────────────────────
+# ─── CUTLASS GEMM setup ───────────────────────────────────────────────────────
 
 _cutlass_gemm1 = None
 _cutlass_gemm2 = None
-_w1_sf_converted = None  # Pre-converted weight SFs per expert
+_w1_sf_converted = None
 _w2_sf_converted = None
+_w1_fp8_flat = None
+_w2_fp8_flat = None
+_w1_sf_cute = None
+_w2_sf_cute = None
 
 
 def _init_cutlass_gemms():
-    """Initialize CUTLASS grouped blockscaled GEMM wrappers (once)."""
     global _cutlass_gemm1, _cutlass_gemm2
     if _cutlass_gemm1 is not None:
         return
@@ -53,47 +56,51 @@ def _init_cutlass_gemms():
 
 
 def preprocess_weights(w1, q1, w2, q2):
-    """Pre-convert weight block scales to MXFP8 per-32-vector format.
-
-    Called once at init. Converts FP32 per-128x128 block scales to
-    per-32-along-K float32 scales (ready for fast GPU MMA layout conversion).
-
-    w1: (LOCAL_EXPERTS, 2, INTER, HIDDEN) fp8
-    q1: (LOCAL_EXPERTS, 2, INTER//128, HIDDEN//128) f32
-    w2: (LOCAL_EXPERTS, HIDDEN, INTER) fp8
-    q2: (LOCAL_EXPERTS, HIDDEN//128, INTER//128) f32
-    """
-    global _w1_sf_converted, _w2_sf_converted
-    from cutlass_gemm_wrapper import fp32_blockscales_to_mxfp8_sf
+    global _w1_sf_converted, _w2_sf_converted, _w1_fp8_flat, _w2_fp8_flat
+    global _w1_sf_cute, _w2_sf_cute
+    from cutlass_gemm_wrapper import fp32_blockscales_to_mxfp8_sf, make_sf_tensor_fast
+    import cutlass
 
     num_experts = w1.shape[0]
     INTER = w1.shape[2]
     HIDDEN = w1.shape[3]
-    sf_vec = 32
 
-    # w1: (E, 2, INTER, HIDDEN) → view per-expert as (2*INTER, HIDDEN)
-    # q1: (E, 2, INTER//128, HIDDEN//128) → view as (2*INTER//128, HIDDEN//128)
-    _w1_sf_converted = []
+    _w1_sf_converted, _w1_fp8_flat, _w1_sf_cute = [], [], []
     for e in range(num_experts):
-        q1_e = q1[e].reshape(-1, q1.shape[-1])  # (2*INTER//128, HIDDEN//128)
-        sf = fp32_blockscales_to_mxfp8_sf(q1_e, 2 * INTER, HIDDEN, sf_vec)  # (2*INTER, HIDDEN//32)
+        q1_e = q1[e].reshape(-1, q1.shape[-1])
+        sf = fp32_blockscales_to_mxfp8_sf(q1_e, 2 * INTER, HIDDEN, 32)
         _w1_sf_converted.append(sf)
+        _w1_fp8_flat.append(w1[e].reshape(-1, HIDDEN).contiguous())
+        sf_cute, sf_torch = make_sf_tensor_fast(sf, 1, 2 * INTER, HIDDEN, 32, cutlass.Float8E8M0FNU)
+        _w1_sf_cute.append((sf_cute, sf_torch))
 
-    # w2: (E, HIDDEN, INTER)
-    # q2: (E, HIDDEN//128, INTER//128)
-    _w2_sf_converted = []
+    _w2_sf_converted, _w2_fp8_flat, _w2_sf_cute = [], [], []
     for e in range(num_experts):
-        sf = fp32_blockscales_to_mxfp8_sf(q2[e], HIDDEN, INTER, sf_vec)  # (HIDDEN, INTER//32)
+        sf = fp32_blockscales_to_mxfp8_sf(q2[e], HIDDEN, INTER, 32)
         _w2_sf_converted.append(sf)
+        _w2_fp8_flat.append(w2[e].contiguous())
+        sf_cute, sf_torch = make_sf_tensor_fast(sf, 1, HIDDEN, INTER, 32, cutlass.Float8E8M0FNU)
+        _w2_sf_cute.append((sf_cute, sf_torch))
 
 
-# ─── Step 0: Permutation ──────────────────────────────────────────────────────
+# ─── Step 0: Permutation + LoRA grouping (fused) ─────────────────────────────
 
 def moe_permute(hidden_states, topk_ids, topk_weights, lora_ids, num_experts):
+    """Sort by expert_id, compute expert offsets AND LoRA grouping in one pass.
+
+    Instead of sorting by expert_id then separately computing LoRA groups,
+    we sort by (expert_id * (MAX_LORAS+1) + lora_id_shifted) to get both
+    expert contiguity AND within-expert lora grouping from a single argsort.
+
+    lora_id is shifted by +1 so that -1 (no lora) becomes 0 and sorts first
+    within each expert group. This means non-LoRA tokens come first per expert.
+    """
     N, K = topk_ids.shape
+    device = topk_ids.device
+
     flat_ids = topk_ids.reshape(-1)
     flat_weights = topk_weights.reshape(-1)
-    flat_token_idx = torch.arange(N, device=topk_ids.device).unsqueeze(1).expand(N, K).reshape(-1)
+    flat_token_idx = torch.arange(N, device=device).unsqueeze(1).expand(N, K).reshape(-1)
 
     valid = flat_ids >= 0
     v_ids = flat_ids[valid]
@@ -101,27 +108,86 @@ def moe_permute(hidden_states, topk_ids, topk_weights, lora_ids, num_experts):
     v_tok = flat_token_idx[valid]
     v_lora = lora_ids[v_tok]
 
-    order = v_ids.argsort(stable=True)
-    sorted_ids = v_ids[order]
+    # Sort by (expert_id, lora_id_shifted) compound key
+    # lora_id_shifted: -1 -> 0, 0 -> 1, ..., 7 -> 8
+    lora_shifted = v_lora.long() + 1  # 0 = no lora, 1..MAX_LORAS = active lora
+    compound_key = v_ids.long() * (MAX_LORAS + 1) + lora_shifted
+    order = compound_key.argsort(stable=True)
 
-    expert_offsets = torch.zeros(num_experts + 1, dtype=torch.int64, device=topk_ids.device)
-    expert_offsets.scatter_add_(0, sorted_ids.to(torch.int64) + 1,
-                                torch.ones_like(sorted_ids, dtype=torch.int64))
+    sorted_expert_ids = v_ids[order]
+    sorted_lora_shifted = lora_shifted[order]
+
+    # Expert offsets (same as before)
+    expert_offsets = torch.zeros(num_experts + 1, dtype=torch.int64, device=device)
+    expert_offsets.scatter_add_(0, sorted_expert_ids.to(torch.int64) + 1,
+                                torch.ones_like(sorted_expert_ids, dtype=torch.int64))
     expert_offsets = expert_offsets.cumsum(0)
+
+    # LoRA grouping: tokens are now sorted by (expert, lora), so we can
+    # extract group info directly from the sorted compound keys
+    sorted_lora_ids = sorted_lora_shifted - 1  # back to -1..MAX_LORAS-1
+    active_lora = sorted_lora_ids >= 0
+    active_idx = active_lora.nonzero(as_tuple=True)[0]
+
+    lora_info = None
+    if active_idx.numel() > 0:
+        # The active tokens are already sorted by (expert, lora_id).
+        # Compute pair keys for the active subset.
+        active_expert_ids = torch.bucketize(active_idx, expert_offsets[1:], right=True)
+        active_lora_ids = sorted_lora_ids[active_idx]
+        pair_keys = active_expert_ids.long() * MAX_LORAS + active_lora_ids.long()
+
+        unique_keys, inverse = pair_keys.unique(return_inverse=True)
+        num_groups = unique_keys.shape[0]
+
+        # Since tokens are already sorted by (expert, lora), consecutive tokens
+        # belong to the same group. Position within group is just the offset
+        # from the group start.
+        group_counts = torch.zeros(num_groups, dtype=torch.int64, device=device)
+        group_counts.scatter_add_(0, inverse, torch.ones_like(inverse))
+        max_m = group_counts.max().item()
+
+        # Positions: since sorted, groups are contiguous.
+        # pos[i] = i - group_start[group_of_i]
+        group_offsets = torch.zeros(num_groups, dtype=torch.int64, device=device)
+        group_offsets[1:] = group_counts[:-1].cumsum(0)
+        pos_in_group = torch.arange(active_idx.numel(), device=device) - group_offsets[inverse]
+
+        expert_ids = (unique_keys // MAX_LORAS).long()
+        lora_ids_grouped = (unique_keys % MAX_LORAS).long()
+
+        # Token-level expert/lora ids for Triton kernel
+        token_eids = active_expert_ids.to(torch.int32)
+        token_lids = active_lora_ids.to(torch.int32)
+
+        lora_info = {
+            "active_idx": active_idx,
+            "inverse": inverse,
+            "pos": pos_in_group,
+            "expert_ids": expert_ids,
+            "lora_ids": lora_ids_grouped,
+            "token_eids": token_eids,
+            "token_lids": token_lids,
+            "G": num_groups,
+            "max_m": max_m,
+        }
+
+    offsets_cpu = expert_offsets.cpu().tolist()
 
     return (
         hidden_states[v_tok[order]],
         v_weights[order],
-        v_lora[order],
+        sorted_lora_ids,
         v_tok[order],
         expert_offsets,
+        offsets_cpu,
+        lora_info,
     )
 
 
 # ─── Step 1: GEMM1 ────────────────────────────────────────────────────────────
 
 def gemm1_blockscaled_ref(permuted_h, w1, q1, expert_offsets, gate_up):
-    """Reference: per-expert dequantized matmul."""
     for e in range(w1.shape[0]):
         s, t = expert_offsets[e].item(), expert_offsets[e + 1].item()
         if s == t:
@@ -132,145 +198,145 @@ def gemm1_blockscaled_ref(permuted_h, w1, q1, expert_offsets, gate_up):
     return gate_up
 
 
-def gemm1_blockscaled_cutlass(permuted_h, w1, expert_offsets, gate_up):
-    """CUTLASS: grouped blockscaled GEMM for gate+up."""
+def _batch_sf_convert(sf_e8m0_i8, offsets_cpu, K, sf_vec=32):
+    """Batch-convert per-expert activation SFs to MMA layout.
+
+    Instead of 8 separate make_sf_tensor_fast calls, pads all experts to
+    max_m and does one batched permutation.
+
+    Returns: list of (cute_tensor, torch_tensor) per active expert.
+    """
+    from cutlass_gemm_wrapper import _ensure_sf_cache, _ceil_div
+    from cutlass.cute.runtime import from_dlpack
+    import cutlass
+
+    sf_k = _ceil_div(K, sf_vec)
+    device = sf_e8m0_i8.device
+
+    # Compute expert sizes and max
+    active_experts = []
+    for e, (s, t) in enumerate(zip(offsets_cpu[:-1], offsets_cpu[1:])):
+        if s != t:
+            active_experts.append((e, s, t, t - s))
+
+    if not active_experts:
+        return []
+
+    max_m = max(sz for _, _, _, sz in active_experts)
+    num_active = len(active_experts)
+
+    # Ensure perm cache for max_m
+    cache = _ensure_sf_cache(1, max_m, sf_k, sf_vec, cutlass.Float8E8M0FNU, device)
+    perm = cache["perm"]
+    tmpl_shape = cache["tmpl_shape"]
+    tmpl_stride = cache["tmpl_stride"]
+
+    # Pad all experts to max_m and stack into (num_active, max_m * sf_k)
+    padded = torch.zeros(num_active, max_m * sf_k, dtype=torch.int8, device=device)
+    for i, (e, s, t, sz) in enumerate(active_experts):
+        n = sz * sf_k
+        padded[i, :n] = sf_e8m0_i8[s:s + sz].reshape(-1)
+
+    # Batch permute — one GPU kernel for all experts
+    all_permuted = padded[:, perm]  # (num_active, perm_size)
+
+    # Create CuTe wrappers (fast — from_dlpack is ~5us each)
+    results = []
+    for i in range(num_active):
+        storage = all_permuted[i].contiguous()
+        tt = torch.as_strided(storage, tmpl_shape, tmpl_stride)
+        ct = from_dlpack(tt, assumed_align=16)
+        ct.element_type = cutlass.Float8E8M0FNU
+        results.append((ct, tt))
+
+    return results
+
+
+def gemm1_blockscaled_cutlass(permuted_h, w1, expert_offsets, gate_up, offsets_cpu=None):
     from cutlass_gemm_wrapper import quantize_activation_mxfp8
 
-    num_experts = w1.shape[0]
     INTER = w1.shape[2]
     HIDDEN = w1.shape[3]
-    sf_vec = 32
 
-    a_list, b_list, sfa_list, sfb_list, c_list = [], [], [], [], []
-    problem_sizes = []
-    offsets_cpu = expert_offsets.cpu()
+    h_fp8_all, h_sf_all = quantize_activation_mxfp8(permuted_h, 32)
+    h_sf_e8m0 = h_sf_all.to(torch.float8_e8m0fnu).view(torch.int8)
 
-    for e in range(num_experts):
-        s, t = offsets_cpu[e].item(), offsets_cpu[e + 1].item()
+    if offsets_cpu is None:
+        offsets_cpu = expert_offsets.cpu().tolist()
+
+    # Batch SF conversion — one GPU kernel instead of 8
+    sfa_cute_list = _batch_sf_convert(h_sf_e8m0, offsets_cpu, HIDDEN)
+
+    a_list, b_list, sfa_list, sfb_list, c_list, problem_sizes = [], [], [], [], [], []
+    sfb_prebuilt, sfa_prebuilt = [], []
+
+    idx = 0
+    for e, (s, t) in enumerate(zip(offsets_cpu[:-1], offsets_cpu[1:])):
         if s == t:
             continue
-        M_e = t - s
-
-        # Quantize activation slice to FP8 + scales
-        h_fp8, h_sf = quantize_activation_mxfp8(permuted_h[s:t], sf_vec)
-
-        # Weight: view (2, INTER, HIDDEN) as (2*INTER, HIDDEN), already FP8
-        w1_e_fp8 = w1[e].reshape(-1, HIDDEN).contiguous()
-
-        a_list.append(h_fp8)
-        b_list.append(w1_e_fp8)
-        sfa_list.append(h_sf)
+        a_list.append(h_fp8_all[s:t])
+        b_list.append(_w1_fp8_flat[e])
+        sfa_list.append(h_sf_all[s:t])  # not used when sfa_prebuilt is set
         sfb_list.append(_w1_sf_converted[e])
+        sfb_prebuilt.append(_w1_sf_cute[e])
+        sfa_prebuilt.append(sfa_cute_list[idx])
         c_list.append(gate_up[s:t])
-        problem_sizes.append((M_e, 2 * INTER, HIDDEN, 1))
+        problem_sizes.append((t - s, 2 * INTER, HIDDEN, 1))
+        idx += 1
 
     if problem_sizes:
-        _cutlass_gemm1(a_list, b_list, sfa_list, sfb_list, c_list, problem_sizes)
-
+        _cutlass_gemm1(a_list, b_list, sfa_list, sfb_list, c_list, problem_sizes,
+                       sfb_prebuilt=sfb_prebuilt, sfa_prebuilt=sfa_prebuilt)
     return gate_up
 
 
 # ─── Step 2: LoRA1 ────────────────────────────────────────────────────────────
 
-def _build_expert_assign(num_tokens, expert_offsets):
-    """Build a tensor mapping each permuted position to its expert id."""
-    expert_assign = torch.empty(num_tokens, dtype=torch.int32, device=expert_offsets.device)
-    offsets_cpu = expert_offsets.cpu()
-    for e in range(expert_offsets.shape[0] - 1):
-        s, t = offsets_cpu[e].item(), offsets_cpu[e + 1].item()
-        if s < t:
-            expert_assign[s:t] = e
-    return expert_assign
-
-
-def _build_grouped_mm_args(active_idx, pair_key, input_tensor, max_loras, device):
-    """Vectorized group building for _grouped_mm. No Python loops.
-
-    Returns: (padded_input, slots, pos_in_group, unique_keys, num_groups, max_m)
-    """
-    active_keys = pair_key[active_idx]
-    unique_keys, inverse = active_keys.unique(return_inverse=True)
-    num_groups = unique_keys.shape[0]
-
-    # Count per group and find max
-    group_counts = torch.zeros(num_groups, dtype=torch.int64, device=device)
-    group_counts.scatter_add_(0, inverse, torch.ones_like(inverse))
-    max_m = group_counts.max().item()
-
-    # Compute position within each group (vectorized)
-    # Sort by group, then use cumsum within each group
-    sort_order = inverse.argsort(stable=True)
-    sorted_inverse = inverse[sort_order]
-
-    # Position = cumulative count within each group - 1
-    ones = torch.ones_like(sorted_inverse)
-    cumsum = torch.zeros_like(sorted_inverse)
-    cumsum[0] = 0
-    same_group = sorted_inverse[1:] == sorted_inverse[:-1]
-    running = torch.zeros_like(sorted_inverse)
-    running[0] = 0
-    # Use cumsum trick: reset at group boundaries
-    group_start = torch.zeros_like(sorted_inverse)
-    group_start[0] = 1
-    group_start[1:] = (~same_group).long()
-    # Cumulative position within group
-    pos_sorted = torch.zeros_like(sorted_inverse)
-    for_cumsum = ones.clone()
-    for_cumsum[0] = 0
-    for_cumsum[1:] = same_group.long()
-    # Actually, simplest vectorized approach: argsort within groups
-    # pos = rank within group = cumcount
-    offsets = torch.zeros(num_groups, dtype=torch.int64, device=device)
-    offsets[1:] = group_counts[:-1].cumsum(0)
-    global_rank = torch.arange(sorted_inverse.shape[0], device=device)
-    pos_sorted = global_rank - offsets[sorted_inverse[sort_order.argsort()]]
-
-    # Unsort
-    pos_in_group = torch.empty_like(inverse)
-    pos_in_group[sort_order] = global_rank - offsets[sorted_inverse]
-
+@torch.compile(mode="max-autotune")
+def _pad_input(input_tensor, active_idx, inverse, pos_in_group, G, max_m):
     DIM = input_tensor.shape[-1]
-    padded = torch.zeros(num_groups, max_m, DIM, dtype=input_tensor.dtype, device=device)
+    padded = torch.zeros(G, max_m, DIM, dtype=input_tensor.dtype, device=input_tensor.device)
     padded[inverse, pos_in_group] = input_tensor[active_idx]
+    return padded
 
-    return padded, inverse, pos_in_group, unique_keys, num_groups, max_m
+
+@torch.compile(mode="max-autotune")
+def _scatter_add_2slice(output, active_idx, delta1, delta2, inv, pos, split):
+    output[active_idx, :split] += delta1[inv, pos]
+    output[active_idx, split:] += delta2[inv, pos]
+    return output
 
 
-def lora1_grouped(permuted_h, gate_up, permuted_lora_ids, expert_offsets,
-                  w1_lora_a, w1_lora_b):
-    """LoRA1 via _grouped_mm: all (expert, lora_id) groups in one kernel."""
-    INTER = w1_lora_b.shape[3]
-    active = permuted_lora_ids >= 0
-    if not active.any():
+def lora1_grouped(permuted_h, gate_up, lora_info, w1_lora_a, w1_lora_b):
+    """LoRA1 via _grouped_mm (better for large INPUT_DIM=6144)."""
+    if lora_info is None:
         return
 
-    expert_assign = _build_expert_assign(permuted_h.shape[0], expert_offsets)
-    pair_key = torch.full_like(expert_assign, -1, dtype=torch.int64)
-    pair_key[active] = (expert_assign[active].long() * MAX_LORAS + permuted_lora_ids[active].long())
+    INTER = w1_lora_b.shape[3]
+    RANK = w1_lora_a.shape[3]
+    ai = lora_info["active_idx"]
+    inv = lora_info["inverse"]
+    pos = lora_info["pos"]
+    eids = lora_info["expert_ids"]
+    lids = lora_info["lora_ids"]
+    G = lora_info["G"]
+    max_m = lora_info["max_m"]
 
-    active_idx = torch.where(active)[0]
-    h_padded, slots, pos, unique_keys, G, max_m = _build_grouped_mm_args(
-        active_idx, pair_key, permuted_h, MAX_LORAS, permuted_h.device)
+    h_padded = _pad_input(permuted_h, ai, inv, pos, G, max_m)
 
-    # Stack weights via advanced indexing (no Python loop)
-    expert_ids = (unique_keys // MAX_LORAS).long()
-    lora_ids = (unique_keys % MAX_LORAS).long()
+    wa_gate = w1_lora_a[lids, eids, 0]
+    wa_up = w1_lora_a[lids, eids, 1]
+    wa_combined = torch.cat([wa_gate, wa_up], dim=1).transpose(-1, -2)
 
-    # w1_lora_a: (MAX_LORAS, LOCAL_EXPERTS, 2, RANK, HIDDEN)
-    # Need: (G, HIDDEN, RANK) = w1_lora_a[lids, eids, 0/1].T
-    wa_gate = w1_lora_a[lora_ids, expert_ids, 0].transpose(-1, -2)  # (G, HIDDEN, RANK)
-    wb_gate = w1_lora_b[lora_ids, expert_ids, 0].transpose(-1, -2)  # (G, RANK, INTER)
-    wa_up = w1_lora_a[lora_ids, expert_ids, 1].transpose(-1, -2)
-    wb_up = w1_lora_b[lora_ids, expert_ids, 1].transpose(-1, -2)
+    tmp_combined = torch._grouped_mm(h_padded, wa_combined)
 
-    # 4 grouped matmuls (2 passes × gate/up)
-    tmp_gate = torch._grouped_mm(h_padded, wa_gate)
-    delta_gate = torch._grouped_mm(tmp_gate, wb_gate)
-    tmp_up = torch._grouped_mm(h_padded, wa_up)
-    delta_up = torch._grouped_mm(tmp_up, wb_up)
+    wb_gate = w1_lora_b[lids, eids, 0].transpose(-1, -2)
+    wb_up = w1_lora_b[lids, eids, 1].transpose(-1, -2)
 
-    gate_up[active_idx, :INTER] += delta_gate[slots, pos]
-    gate_up[active_idx, INTER:] += delta_up[slots, pos]
+    delta_gate = torch._grouped_mm(tmp_combined[:, :, :RANK].contiguous(), wb_gate)
+    delta_up = torch._grouped_mm(tmp_combined[:, :, RANK:].contiguous(), wb_up)
+
+    _scatter_add_2slice(gate_up, ai, delta_gate, delta_up, inv, pos, INTER)
 
 
 # ─── Step 3: SwiGLU ───────────────────────────────────────────────────────────
@@ -280,10 +346,32 @@ def swiglu(gate_up):
     return F.silu(gate) * up
 
 
+_swiglu_quantize_cache = {}
+
+def _make_swiglu_quantize(K, sf_vec_size):
+    fp8_max = torch.finfo(torch.float8_e4m3fn).max
+    sf_k = (K + sf_vec_size - 1) // sf_vec_size
+
+    @torch.compile(mode="reduce-overhead")
+    def _fused(gate_up):
+        gate, up = gate_up.chunk(2, dim=-1)
+        intermediate = F.silu(gate) * up
+        x_grouped = intermediate.reshape(intermediate.shape[0], sf_k, sf_vec_size)
+        scale = (x_grouped.abs().amax(dim=-1) / fp8_max).clamp(min=1e-12)
+        x_fp8 = (x_grouped / scale.unsqueeze(-1)).reshape(intermediate.shape).to(torch.float8_e4m3fn)
+        return x_fp8, scale, intermediate.clone()
+    return _fused
+
+def swiglu_and_quantize(gate_up, K, sf_vec_size=32):
+    key = (K, sf_vec_size)
+    if key not in _swiglu_quantize_cache:
+        _swiglu_quantize_cache[key] = _make_swiglu_quantize(K, sf_vec_size)
+    return _swiglu_quantize_cache[key](gate_up)
+
+
 # ─── Step 4: GEMM2 ────────────────────────────────────────────────────────────
 
 def gemm2_blockscaled_ref(intermediate, w2, q2, expert_offsets, down):
-    """Reference: per-expert dequantized matmul."""
     for e in range(w2.shape[0]):
         s, t = expert_offsets[e].item(), expert_offsets[e + 1].item()
         if s == t:
@@ -293,75 +381,62 @@ def gemm2_blockscaled_ref(intermediate, w2, q2, expert_offsets, down):
     return down
 
 
-def gemm2_blockscaled_cutlass(intermediate, w2, expert_offsets, down):
-    """CUTLASS: grouped blockscaled GEMM for down projection."""
-    from cutlass_gemm_wrapper import quantize_activation_mxfp8
-
-    num_experts = w2.shape[0]
+def gemm2_blockscaled_cutlass_preq(inter_fp8_all, inter_sf_all, w2, expert_offsets, down, offsets_cpu=None):
     HIDDEN = w2.shape[1]
     INTER = w2.shape[2]
-    sf_vec = 32
 
-    a_list, b_list, sfa_list, sfb_list, c_list = [], [], [], [], []
-    problem_sizes = []
-    offsets_cpu = expert_offsets.cpu()
+    inter_sf_e8m0 = inter_sf_all.to(torch.float8_e8m0fnu).view(torch.int8)
 
-    for e in range(num_experts):
-        s, t = offsets_cpu[e].item(), offsets_cpu[e + 1].item()
+    if offsets_cpu is None:
+        offsets_cpu = expert_offsets.cpu().tolist()
+
+    # Batch SF conversion
+    sfa_cute_list = _batch_sf_convert(inter_sf_e8m0, offsets_cpu, INTER)
+
+    a_list, b_list, sfa_list, sfb_list, c_list, problem_sizes = [], [], [], [], [], []
+    sfb_prebuilt, sfa_prebuilt = [], []
+
+    idx = 0
+    for e, (s, t) in enumerate(zip(offsets_cpu[:-1], offsets_cpu[1:])):
         if s == t:
             continue
-        M_e = t - s
-
-        inter_fp8, inter_sf = quantize_activation_mxfp8(intermediate[s:t], sf_vec)
-        w2_e_fp8 = w2[e].contiguous()  # (HIDDEN, INTER), already FP8
-
-        a_list.append(inter_fp8)
-        b_list.append(w2_e_fp8)
-        sfa_list.append(inter_sf)
+        a_list.append(inter_fp8_all[s:t])
+        b_list.append(_w2_fp8_flat[e])
+        sfa_list.append(inter_sf_all[s:t])
         sfb_list.append(_w2_sf_converted[e])
+        sfb_prebuilt.append(_w2_sf_cute[e])
+        sfa_prebuilt.append(sfa_cute_list[idx])
         c_list.append(down[s:t])
-        problem_sizes.append((M_e, HIDDEN, INTER, 1))
+        problem_sizes.append((t - s, HIDDEN, INTER, 1))
+        idx += 1
 
     if problem_sizes:
-        _cutlass_gemm2(a_list, b_list, sfa_list, sfb_list, c_list, problem_sizes)
-
+        _cutlass_gemm2(a_list, b_list, sfa_list, sfb_list, c_list, problem_sizes,
+                       sfb_prebuilt=sfb_prebuilt, sfa_prebuilt=sfa_prebuilt)
     return down
 
 
 # ─── Step 5: LoRA2 ────────────────────────────────────────────────────────────
 
-def lora2_grouped(intermediate, down, permuted_lora_ids, expert_offsets,
-                  w2_lora_a, w2_lora_b):
-    """LoRA2 via _grouped_mm: all (expert, lora_id) groups in one kernel."""
-    active = permuted_lora_ids >= 0
-    if not active.any():
+def lora2_grouped(intermediate, down, lora_info, w2_lora_a, w2_lora_b):
+    """LoRA2 via Triton fused kernel."""
+    if lora_info is None:
         return
+    from fused_kernels import fused_lora
 
-    expert_assign = _build_expert_assign(intermediate.shape[0], expert_offsets)
-    pair_key = torch.full_like(expert_assign, -1, dtype=torch.int64)
-    pair_key[active] = (expert_assign[active].long() * MAX_LORAS + permuted_lora_ids[active].long())
+    ai = lora_info["active_idx"]
+    token_eids = lora_info["token_eids"]
+    token_lids = lora_info["token_lids"]
 
-    active_idx = torch.where(active)[0]
-    inter_padded, slots, pos, unique_keys, G, max_m = _build_grouped_mm_args(
-        active_idx, pair_key, intermediate, MAX_LORAS, intermediate.device)
-
-    expert_ids = (unique_keys // MAX_LORAS).long()
-    lora_ids = (unique_keys % MAX_LORAS).long()
-
-    wa = w2_lora_a[lora_ids, expert_ids].transpose(-1, -2)  # (G, INTER, RANK)
-    wb = w2_lora_b[lora_ids, expert_ids].transpose(-1, -2)  # (G, RANK, HIDDEN)
-
-    tmp = torch._grouped_mm(inter_padded, wa)
-    delta = torch._grouped_mm(tmp, wb)
-
-    down[active_idx] += delta[slots, pos]
+    fused_lora(intermediate, down, w2_lora_a, w2_lora_b,
+               ai, token_eids, token_lids)
 
 
 # ─── Step 6: Weighted unpermute ───────────────────────────────────────────────
 
 def weighted_unpermute(down, permuted_weights, token_indices, output):
-    weighted = (permuted_weights.unsqueeze(1) * down).to(output.dtype)
-    output.index_add_(0, token_indices, weighted)
+    from fused_kernels import fused_weighted_unpermute
+    fused_weighted_unpermute(down, permuted_weights, token_indices, output)
 
 
 # ─── Utility ──────────────────────────────────────────────────────────────────
@@ -377,6 +452,8 @@ def _dequantize_fp8_block(w_fp8, scales, block_size=128):
 
 # ─── Full pipeline ────────────────────────────────────────────────────────────
 
+_aux_stream = None
+
 def fused_moe_lora_forward(
     hidden_states, topk_ids, topk_weights,
     w1, w2, q1, q2, output,
@@ -384,10 +461,20 @@ def fused_moe_lora_forward(
     workspace_gate_up, workspace_down,
     use_cutlass=USE_CUTLASS,
 ):
-    output.zero_()
+    global _aux_stream
+    if _aux_stream is None:
+        _aux_stream = torch.cuda.Stream()
 
-    # Step 0: Permute
-    permuted_h, permuted_weights, permuted_lora_ids, token_indices, expert_offsets = (
+    # Overlap output.zero_() with permutation
+    main_event = torch.cuda.Event()
+    main_event.record()
+    with torch.cuda.stream(_aux_stream):
+        _aux_stream.wait_event(main_event)
+        output.zero_()
+
+    # Step 0: Permute + LoRA grouping (fused — single argsort)
+    permuted_h, permuted_weights, permuted_lora_ids, token_indices, \
+        expert_offsets, offsets_cpu, lora_info = (
         moe_permute(hidden_states, topk_ids, topk_weights, lora_ids, LOCAL_EXPERTS)
     )
     total = permuted_h.shape[0]
@@ -395,29 +482,33 @@ def fused_moe_lora_forward(
     # Step 1: GEMM1
     gate_up = workspace_gate_up[:total]
     if use_cutlass:
-        gemm1_blockscaled_cutlass(permuted_h, w1, expert_offsets, gate_up)
+        gemm1_blockscaled_cutlass(permuted_h, w1, expert_offsets, gate_up, offsets_cpu)
     else:
         gemm1_blockscaled_ref(permuted_h, w1, q1, expert_offsets, gate_up)
 
     # Step 2: LoRA1
-    lora1_grouped(permuted_h, gate_up, permuted_lora_ids, expert_offsets,
-                  w1_lora_a, w1_lora_b)
+    lora1_grouped(permuted_h, gate_up, lora_info, w1_lora_a, w1_lora_b)
 
-    # Step 3: SwiGLU
-    intermediate = swiglu(gate_up)
+    # Step 3: SwiGLU (fused with GEMM2 input quantization when using CUTLASS)
+    if use_cutlass:
+        torch.compiler.cudagraph_mark_step_begin()
+        inter_fp8, inter_sf, intermediate = swiglu_and_quantize(gate_up, MOE_INTERMEDIATE_SIZE, 32)
+    else:
+        intermediate = swiglu(gate_up)
 
     # Step 4: GEMM2
     down = workspace_down[:total]
     if use_cutlass:
-        gemm2_blockscaled_cutlass(intermediate, w2, expert_offsets, down)
+        gemm2_blockscaled_cutlass_preq(inter_fp8, inter_sf, w2, expert_offsets, down, offsets_cpu)
     else:
         gemm2_blockscaled_ref(intermediate, w2, q2, expert_offsets, down)
 
     # Step 5: LoRA2
-    lora2_grouped(intermediate, down, permuted_lora_ids, expert_offsets,
-                  w2_lora_a, w2_lora_b)
+    lora2_grouped(intermediate, down, lora_info, w2_lora_a, w2_lora_b)
 
     # Step 6: Unpermute
+    zero_event = _aux_stream.record_event()
+    zero_event.wait()
     weighted_unpermute(down, permuted_weights, token_indices, output)
     return output
 
@@ -529,15 +620,14 @@ if __name__ == "__main__":
     device = "cuda"
     inputs = make_inputs(NUM_TOKENS)
 
-    # ── Init CUTLASS ──
     if USE_CUTLASS:
         print("Initializing CUTLASS kernels...")
         _init_cutlass_gemms()
         preprocess_weights(inputs["w1"], inputs["q1"], inputs["w2"], inputs["q2"])
         print("Done.")
 
-    # ── Correctness: CUTLASS pipeline vs meow.py ──
-    print(f"\n=== Correctness: CUTLASS vs meow.py (N={NUM_TOKENS}) ===")
+    # ── Correctness ──
+    print(f"\n=== Correctness: ours vs meow.py (N={NUM_TOKENS}) ===")
 
     output_meow = torch.zeros(NUM_TOKENS, HIDDEN_SIZE, dtype=torch.bfloat16, device=device)
     meow_reference_forward(
@@ -558,7 +648,6 @@ if __name__ == "__main__":
 
     routed = inputs["topk_ids"].sum(dim=1) != -TOP_K
     diff = (output_meow[routed] - output_ours[routed]).abs()
-    rel = diff / (output_meow[routed].abs() + 1e-8)
     print(f"  Routed tokens: {routed.sum().item()} / {NUM_TOKENS}")
     print(f"  Max abs diff:  {diff.max().item():.4e}")
     print(f"  Mean abs diff: {diff.mean().item():.4e}")
@@ -592,7 +681,8 @@ if __name__ == "__main__":
 
     # ── Per-step profiling ──
     print(f"\n=== Per-step timing ===")
-    permuted_h, permuted_weights, permuted_lora_ids, token_indices, expert_offsets = (
+    permuted_h, permuted_weights, permuted_lora_ids, token_indices, \
+        expert_offsets, offsets_cpu, lora_info = (
         moe_permute(inputs["hidden_states"], inputs["topk_ids"],
                      inputs["topk_weights"], inputs["lora_ids"], LOCAL_EXPERTS)
     )
@@ -600,37 +690,43 @@ if __name__ == "__main__":
     gate_up = inputs["workspace_gate_up"][:total]
     down_ws = inputs["workspace_down"][:total]
 
-    gemm1_fn = gemm1_blockscaled_cutlass if USE_CUTLASS else gemm1_blockscaled_ref
-    gemm2_fn = gemm2_blockscaled_cutlass if USE_CUTLASS else gemm2_blockscaled_ref
-    gemm1_args = (permuted_h, inputs["w1"], expert_offsets, gate_up) if USE_CUTLASS else \
-                 (permuted_h, inputs["w1"], inputs["q1"], expert_offsets, gate_up)
-    gemm2_args_fn = lambda inter: (inter, inputs["w2"], expert_offsets, down_ws) if USE_CUTLASS else \
-                                  (inter, inputs["w2"], inputs["q2"], expert_offsets, down_ws)
-
     t0 = time_fn(moe_permute, inputs["hidden_states"], inputs["topk_ids"],
                  inputs["topk_weights"], inputs["lora_ids"], LOCAL_EXPERTS)
-    print(f"  Step 0 (permute):    {t0:.1f} ms")
+    print(f"  Step 0 (permute+grouping): {t0:.1f} ms")
 
-    t1 = time_fn(gemm1_fn, *gemm1_args)
-    print(f"  Step 1 (GEMM1):      {t1:.1f} ms")
+    if USE_CUTLASS:
+        t1 = time_fn(gemm1_blockscaled_cutlass, permuted_h, inputs["w1"],
+                     expert_offsets, gate_up, offsets_cpu)
+    else:
+        t1 = time_fn(gemm1_blockscaled_ref, permuted_h, inputs["w1"],
+                     inputs["q1"], expert_offsets, gate_up)
+    print(f"  Step 1 (GEMM1):           {t1:.1f} ms")
 
-    t2 = time_fn(lora1_grouped, permuted_h, gate_up, permuted_lora_ids,
-                 expert_offsets, inputs["w1_lora_a"], inputs["w1_lora_b"])
-    print(f"  Step 2 (LoRA1):      {t2:.1f} ms")
+    t2 = time_fn(lora1_grouped, permuted_h, gate_up, lora_info,
+                 inputs["w1_lora_a"], inputs["w1_lora_b"])
+    print(f"  Step 2 (LoRA1):           {t2:.1f} ms")
 
     intermediate = swiglu(gate_up)
     t3 = time_fn(swiglu, gate_up)
-    print(f"  Step 3 (SwiGLU):     {t3:.1f} ms")
+    print(f"  Step 3 (SwiGLU):          {t3:.1f} ms")
 
-    t4 = time_fn(gemm2_fn, *gemm2_args_fn(intermediate))
-    print(f"  Step 4 (GEMM2):      {t4:.1f} ms")
+    if USE_CUTLASS:
+        def _gemm2_step():
+            torch.compiler.cudagraph_mark_step_begin()
+            fp8, sf, inter = swiglu_and_quantize(gate_up, MOE_INTERMEDIATE_SIZE, 32)
+            gemm2_blockscaled_cutlass_preq(fp8, sf, inputs["w2"], expert_offsets, down_ws, offsets_cpu)
+        t4 = time_fn(_gemm2_step)
+    else:
+        t4 = time_fn(gemm2_blockscaled_ref, intermediate, inputs["w2"],
+                     inputs["q2"], expert_offsets, down_ws)
+    print(f"  Step 3+4 (SwiGLU+GEMM2):  {t4:.1f} ms")
 
-    t5 = time_fn(lora2_grouped, intermediate, down_ws, permuted_lora_ids,
-                 expert_offsets, inputs["w2_lora_a"], inputs["w2_lora_b"])
-    print(f"  Step 5 (LoRA2):      {t5:.1f} ms")
+    t5 = time_fn(lora2_grouped, intermediate, down_ws, lora_info,
+                 inputs["w2_lora_a"], inputs["w2_lora_b"])
+    print(f"  Step 5 (LoRA2):           {t5:.1f} ms")
 
     t6 = time_fn(weighted_unpermute, down_ws, permuted_weights,
                  token_indices, output_ours)
-    print(f"  Step 6 (unpermute):  {t6:.1f} ms")
+    print(f"  Step 6 (unpermute):       {t6:.1f} ms")
 
-    print(f"  Sum:                 {t0+t1+t2+t3+t4+t5+t6:.1f} ms")
+    print(f"  Sum:                      {t0+t1+t2+t4+t5+t6:.1f} ms")
