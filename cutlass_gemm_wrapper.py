@@ -96,43 +96,39 @@ def _ensure_sf_cache(L, MN, sf_k, sf_vec_size, sf_dtype, device="cuda"):
     return entry
 
 
-def make_sf_tensor_fast(sf_f32, L, MN, K, sf_vec_size, sf_dtype):
+def make_sf_tensor_fast(sf_f32, L, MN, K, sf_vec_size, sf_dtype, pre_cast_i8=None):
     """Convert float32 scales to e8m0 tensor in MMA layout. ~60us on GPU.
 
     sf_f32: (MN, sf_k) or (L, MN, sf_k) float32 on GPU
-    Returns: (cute_tensor, torch_tensor) — newly allocated each call
+    pre_cast_i8: optional pre-cast int8 view (skips f32→e8m0 cast)
+    Returns: (cute_tensor, torch_tensor)
     """
     sf_k = max(1, _ceil_div(K, sf_vec_size))
-    device = sf_f32.device if sf_f32.is_cuda else "cuda"
+    device = (pre_cast_i8 if pre_cast_i8 is not None else sf_f32).device
+    if not isinstance(device, str) and hasattr(device, 'type'):
+        pass  # already a device
+    else:
+        device = "cuda"
 
     cache = _ensure_sf_cache(L, MN, sf_k, sf_vec_size, sf_dtype, device)
     perm = cache["perm"]
     tmpl_shape = cache["tmpl_shape"]
     tmpl_stride = cache["tmpl_stride"]
-    numel = cache["numel"]
 
-    # Prepare input
-    if sf_f32.dim() == 2:
-        sf_f32 = sf_f32.unsqueeze(0)
+    if pre_cast_i8 is not None:
+        # Already cast to e8m0 and viewed as int8 — just permute
+        storage = pre_cast_i8[:MN * sf_k].reshape(-1)[perm].contiguous()
+    else:
+        if sf_f32.dim() == 2:
+            sf_f32 = sf_f32.unsqueeze(0)
+        if sf_f32.shape[1] < MN or sf_f32.shape[2] < sf_k:
+            padded = torch.ones(L, MN, sf_k, dtype=torch.float32, device=device)
+            padded[:sf_f32.shape[0], :sf_f32.shape[1], :sf_f32.shape[2]] = sf_f32
+            sf_f32 = padded
+        sf_e8m0 = sf_f32[:L, :MN, :sf_k].to(torch.float8_e8m0fnu)
+        storage = sf_e8m0.reshape(-1).view(torch.int8)[perm].contiguous()
 
-    # Pad if needed
-    if sf_f32.shape[1] < MN or sf_f32.shape[2] < sf_k:
-        padded = torch.ones(L, MN, sf_k, dtype=torch.float32, device=device)
-        padded[:sf_f32.shape[0], :sf_f32.shape[1], :sf_f32.shape[2]] = sf_f32
-        sf_f32 = padded
-
-    # Fast GPU permute (~15us)
-    mma_flat_f32 = sf_f32[:L, :MN, :sf_k].reshape(-1)[perm]
-
-    # Cast f32 → e8m0 (~20us)
-    mma_flat_e8m0 = mma_flat_f32.to(torch.float8_e8m0fnu)
-
-    # Create backing storage and strided view
-    storage = torch.empty(numel, dtype=torch.int8, device=device)
-    storage.copy_(mma_flat_e8m0.view(torch.int8))
     torch_tensor = torch.as_strided(storage, tmpl_shape, tmpl_stride)
-
-    # Wrap as CuTe tensor
     cute_tensor = from_dlpack(torch_tensor, assumed_align=16)
     cute_tensor.element_type = sf_dtype
 
@@ -148,24 +144,34 @@ def fp32_blockscales_to_mxfp8_sf(block_scales, M, K, sf_vec_size=32):
     return sf[..., :_ceil_div(K, sf_vec_size)]
 
 
-def quantize_activation_mxfp8(x, sf_vec_size=32):
-    """Quantize BF16 → FP8E4M3FN + float32 per-vector scales.
-
-    x: (M, K) bfloat16.  Returns: (x_fp8, x_sf)
-    """
-    M, K = x.shape
+def _make_quantize_fn(K, sf_vec_size):
+    """Create a compiled quantization function for given K and sf_vec_size."""
     fp8_max = torch.finfo(torch.float8_e4m3fn).max
     sf_k = _ceil_div(K, sf_vec_size)
     K_padded = sf_k * sf_vec_size
+    needs_pad = K_padded > K
 
-    if K_padded > K:
-        x = torch.nn.functional.pad(x, (0, K_padded - K))
+    def _quantize(x):
+        if needs_pad:
+            x = torch.nn.functional.pad(x, (0, K_padded - K))
+        x_grouped = x.reshape(x.shape[0], sf_k, sf_vec_size)
+        scale = (x_grouped.abs().amax(dim=-1) / fp8_max).clamp(min=1e-12)
+        x_fp8 = (x_grouped / scale.unsqueeze(-1)).reshape(x.shape[0], K_padded)[:, :K].to(torch.float8_e4m3fn)
+        return x_fp8, scale
 
-    x_grouped = x.reshape(M, sf_k, sf_vec_size)
-    scale = (x_grouped.abs().amax(dim=-1) / fp8_max).clamp(min=1e-12)
-    x_fp8 = (x_grouped / scale.unsqueeze(-1)).reshape(M, K_padded)[:, :K].to(torch.float8_e4m3fn)
+    return torch.compile(_quantize, mode="max-autotune")
 
-    return x_fp8, scale
+
+_quantize_cache: Dict[tuple, callable] = {}
+
+
+def quantize_activation_mxfp8(x, sf_vec_size=32):
+    """Quantize BF16 → FP8E4M3FN + float32 per-vector scales. Uses torch.compile."""
+    K = x.shape[1]
+    key = (K, sf_vec_size)
+    if key not in _quantize_cache:
+        _quantize_cache[key] = _make_quantize_fn(K, sf_vec_size)
+    return _quantize_cache[key](x)
 
 
 # ─── Grouped GEMM wrapper ─────────────────────────────────────────────────────
@@ -218,17 +224,43 @@ class CutlassGroupedBlockscaledGemm:
         self.stream = cutlass_torch.default_stream()
         self._compiled = None
         self._compiled_key = None
+        # Pre-allocated metadata tensors (keyed by num_groups)
+        self._meta_cache: Dict[int, dict] = {}
 
     def _total_clusters(self, problem_sizes):
         ct = tuple(c * s for c, s in zip([128, self.mma_tiler_mn[1]], self.cluster_shape_mn))
         return sum(_ceil_div(m, ct[0]) * _ceil_div(n, ct[1]) for m, n, _, _ in problem_sizes)
 
-    def warmup_sf_cache(self, problem_sizes_mnkl):
-        """Pre-build SF permutation caches for all group shapes. Call once at init."""
-        for m, n, k, l in problem_sizes_mnkl:
-            sf_k = max(1, _ceil_div(k, self.sf_vec_size))
-            _ensure_sf_cache(l, m, sf_k, self.sf_vec_size, self.sf_dtype)
-            _ensure_sf_cache(l, n, sf_k, self.sf_vec_size, self.sf_dtype)
+    def _ensure_meta(self, num_groups):
+        """Pre-allocate CuTe metadata tensors for a given num_groups. Called once."""
+        if num_groups in self._meta_cache:
+            return self._meta_cache[num_groups]
+
+        # Create template torch tensors and their CuTe wrappers
+        mnkl_torch = torch.zeros(num_groups, 4, dtype=torch.int32)
+        t_mnkl, mnkl_torch_gpu = cutlass_torch.cute_tensor_like(
+            mnkl_torch, cutlass.Int32, False, assumed_align=16)
+
+        strides_torch = torch.zeros(num_groups, 3, 2, dtype=torch.int32)
+        t_strides, strides_torch_gpu = cutlass_torch.cute_tensor_like(
+            strides_torch, cutlass.Int32, False, assumed_align=16)
+
+        ptrs_abc_torch = torch.zeros(num_groups, 3, dtype=torch.int64)
+        t_ptrs_abc, ptrs_abc_torch_gpu = cutlass_torch.cute_tensor_like(
+            ptrs_abc_torch, cutlass.Int64, False, assumed_align=16)
+
+        ptrs_sfasfb_torch = torch.zeros(num_groups, 2, dtype=torch.int64)
+        t_ptrs_sfasfb, ptrs_sfasfb_torch_gpu = cutlass_torch.cute_tensor_like(
+            ptrs_sfasfb_torch, cutlass.Int64, False, assumed_align=16)
+
+        entry = {
+            "t_mnkl": t_mnkl, "mnkl_gpu": mnkl_torch_gpu,
+            "t_strides": t_strides, "strides_gpu": strides_torch_gpu,
+            "t_ptrs_abc": t_ptrs_abc, "ptrs_abc_gpu": ptrs_abc_torch_gpu,
+            "t_ptrs_sfasfb": t_ptrs_sfasfb, "ptrs_sfasfb_gpu": ptrs_sfasfb_torch_gpu,
+        }
+        self._meta_cache[num_groups] = entry
+        return entry
 
     def __call__(
         self,
@@ -238,42 +270,56 @@ class CutlassGroupedBlockscaledGemm:
         sfb_f32_per_group: List[torch.Tensor],
         c_per_group: List[torch.Tensor],
         problem_sizes_mnkl: List[Tuple[int, int, int, int]],
+        sfb_prebuilt: list = None,
+        sfa_precast_i8: list = None,
+        sfa_prebuilt: list = None,  # Pre-built CuTe SF tensors for activations
     ):
         num_groups = len(problem_sizes_mnkl)
-        ptrs_abc, strides_abc, ptrs_sfasfb = [], [], []
+
+        ptrs_abc_raw = []
+        strides_abc_raw = []
+        ptrs_sfasfb_raw = []
         _keep = []
 
         for g in range(num_groups):
             m, n, k, l = problem_sizes_mnkl[g]
 
-            ptrs_abc.append([
+            ptrs_abc_raw.append([
                 a_fp8_per_group[g].data_ptr(),
                 b_fp8_per_group[g].data_ptr(),
                 c_per_group[g].data_ptr(),
             ])
-            strides_abc.append([(k, 1), (k, 1), (n, 1)])
+            strides_abc_raw.append([(k, 1), (k, 1), (n, 1)])
 
-            # Fast SF: ~60us per tensor (GPU permute + cast)
-            sfa_cute, sfa_torch = make_sf_tensor_fast(
-                sfa_f32_per_group[g], l, m, k, self.sf_vec_size, self.sf_dtype)
-            sfb_cute, sfb_torch = make_sf_tensor_fast(
-                sfb_f32_per_group[g], l, n, k, self.sf_vec_size, self.sf_dtype)
+            # Activation SF
+            if sfa_prebuilt is not None:
+                sfa_cute, sfa_torch = sfa_prebuilt[g]
+            elif sfa_precast_i8 is not None:
+                sfa_cute, sfa_torch = make_sf_tensor_fast(
+                    sfa_f32_per_group[g], l, m, k, self.sf_vec_size, self.sf_dtype,
+                    pre_cast_i8=sfa_precast_i8[g])
+            else:
+                sfa_cute, sfa_torch = make_sf_tensor_fast(
+                    sfa_f32_per_group[g], l, m, k, self.sf_vec_size, self.sf_dtype)
 
-            ptrs_sfasfb.append([sfa_torch.data_ptr(), sfb_torch.data_ptr()])
+            # Weight SF
+            if sfb_prebuilt is not None:
+                sfb_cute, sfb_torch = sfb_prebuilt[g]
+            else:
+                sfb_cute, sfb_torch = make_sf_tensor_fast(
+                    sfb_f32_per_group[g], l, n, k, self.sf_vec_size, self.sf_dtype)
+
+            ptrs_sfasfb_raw.append([sfa_torch.data_ptr(), sfb_torch.data_ptr()])
             _keep.extend([sfa_cute, sfa_torch, sfb_cute, sfb_torch])
 
-        t_mnkl, _ = cutlass_torch.cute_tensor_like(
-            torch.tensor(problem_sizes_mnkl, dtype=torch.int32),
-            cutlass.Int32, False, assumed_align=16)
-        t_strides, _ = cutlass_torch.cute_tensor_like(
-            torch.tensor(strides_abc, dtype=torch.int32),
-            cutlass.Int32, False, assumed_align=16)
-        t_ptrs_abc, _ = cutlass_torch.cute_tensor_like(
-            torch.tensor(ptrs_abc, dtype=torch.int64),
-            cutlass.Int64, False, assumed_align=16)
-        t_ptrs_sfasfb, _ = cutlass_torch.cute_tensor_like(
-            torch.tensor(ptrs_sfasfb, dtype=torch.int64),
-            cutlass.Int64, False, assumed_align=16)
+        # Get pre-allocated metadata (or create on first call for this num_groups)
+        meta = self._ensure_meta(num_groups)
+
+        # Overwrite backing storage with new data (no cute_tensor_like calls)
+        meta["mnkl_gpu"].copy_(torch.tensor(problem_sizes_mnkl, dtype=torch.int32))
+        meta["strides_gpu"].copy_(torch.tensor(strides_abc_raw, dtype=torch.int32))
+        meta["ptrs_abc_gpu"].copy_(torch.tensor(ptrs_abc_raw, dtype=torch.int64))
+        meta["ptrs_sfasfb_gpu"].copy_(torch.tensor(ptrs_sfasfb_raw, dtype=torch.int64))
 
         total_clusters = self._total_clusters(problem_sizes_mnkl)
 
@@ -283,7 +329,8 @@ class CutlassGroupedBlockscaledGemm:
                 self.kernel,
                 self.initial_a, self.initial_b, self.initial_c,
                 self.initial_sfa, self.initial_sfb,
-                num_groups, t_mnkl, t_strides, t_ptrs_abc, t_ptrs_sfasfb,
+                num_groups, meta["t_mnkl"], meta["t_strides"],
+                meta["t_ptrs_abc"], meta["t_ptrs_sfasfb"],
                 total_clusters, self.tensormap,
                 self.max_active_clusters, self.stream,
                 options="--opt-level 2",
@@ -293,7 +340,8 @@ class CutlassGroupedBlockscaledGemm:
         self._compiled(
             self.initial_a, self.initial_b, self.initial_c,
             self.initial_sfa, self.initial_sfb,
-            t_mnkl, t_strides, t_ptrs_abc, t_ptrs_sfasfb,
+            meta["t_mnkl"], meta["t_strides"],
+            meta["t_ptrs_abc"], meta["t_ptrs_sfasfb"],
             self.tensormap, self.stream,
         )
 
